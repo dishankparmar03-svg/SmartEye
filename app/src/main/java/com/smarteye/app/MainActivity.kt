@@ -53,6 +53,8 @@ class MainActivity : AppCompatActivity() {
     private var currentMode = "SURVEILLANCE"
     private lateinit var modeText: TextView
     private lateinit var btnStop: Button
+    private var faceDetector: com.google.mediapipe.tasks.vision.facedetector.FaceDetector? = null
+    private var attentionScore = 100f
 
 
     @Volatile
@@ -85,8 +87,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupDetector()
+        if (currentMode == "CLASSROOM") setupFaceDetector()
         startStreamServer()
         cameraExecutor = Executors.newSingleThreadExecutor()
+    }
+
+    private fun setupFaceDetector() {
+        try {
+            val baseOptions = com.google.mediapipe.tasks.core.BaseOptions.builder()
+                .setModelAssetPath("face_detection_short_range.tflite")
+                .build()
+            val options = com.google.mediapipe.tasks.vision.facedetector.FaceDetector
+                .FaceDetectorOptions.builder()
+                .setBaseOptions(baseOptions)
+                .setMinDetectionConfidence(0.5f)
+                .build()
+            faceDetector = com.google.mediapipe.tasks.vision.facedetector.FaceDetector
+                .createFromOptions(this, options)
+        } catch (e: Exception) {
+            android.util.Log.e("SmartEye", "Face detector setup failed: ${e.message}")
+        }
     }
 
     private fun endSession() {
@@ -174,6 +194,60 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    private fun updateAttentionScore(
+        result: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult
+    ) {
+        val detections = result.detections()
+        if (detections.isEmpty()) return
+
+        var attentiveCount = 0
+        for (detection in detections) {
+            val keypoints = detection.keypoints()
+            if (keypoints.isEmpty) continue
+            val kp = keypoints.get()
+            if (kp.size < 6) continue
+
+            // Keypoint 0 = right eye, 1 = left eye, 2 = nose tip
+            // 3 = mouth center, 4 = right ear, 5 = left ear
+            val rightEye = kp[0]
+            val leftEye = kp[1]
+            val noseTip = kp[2]
+            val rightEar = kp[4]
+            val leftEar = kp[5]
+
+            val eyeLevelDiff = Math.abs(rightEye.y() - leftEye.y())
+            val noseX = noseTip.x()
+            val leftEarX = leftEar.x()
+            val rightEarX = rightEar.x()
+
+// How centered is the nose between the ears (0 = perfect center)
+            val faceWidth = Math.abs(leftEarX - rightEarX)
+            val noseOffset = Math.abs(noseX - (leftEarX + rightEarX) / 2f)
+            val noseCenterRatio = if (faceWidth > 0) noseOffset / faceWidth else 1f
+
+// Eyes must be very level (strict)
+            // Eyes reasonably level
+            val eyesLevel = eyeLevelDiff < 0.06f
+
+// Nose reasonably centered
+            val noseCentered = noseCenterRatio < 0.25f
+
+// Eyes above nose
+            val eyesAboveNose = rightEye.y() < (noseTip.y() - 0.02f) &&
+                    leftEye.y() < (noseTip.y() - 0.02f)
+
+            if (eyesLevel && noseCentered && eyesAboveNose) {
+                attentiveCount++
+            }
+        }
+
+        val score = (attentiveCount.toFloat() / detections.size * 100f)
+        // Smooth the score — don't jump suddenly
+        attentionScore = attentionScore * 0.6f + score * 0.4f
+        runOnUiThread {
+            overlayView.setAttentionScore(attentionScore, currentMode)
+        }
+    }
     private fun processFrame(imageProxy: ImageProxy) {
         val bitmap = Bitmap.createBitmap(
             imageProxy.width, imageProxy.height, Bitmap.Config.ARGB_8888
@@ -192,6 +266,14 @@ class MainActivity : AppCompatActivity() {
         try {
             val mpImage = BitmapImageBuilder(rotated).build()
             val result = detector.detect(mpImage)
+
+            // Run face detection in classroom mode
+            var faceResult: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult? = null
+            if (currentMode == "CLASSROOM") {
+                faceResult = faceDetector?.detect(mpImage)
+                faceResult?.let { updateAttentionScore(it) }
+            }
+
             runOnUiThread { handleResult(result, rotated.width, rotated.height) }
         } catch (e: Exception) {
             Log.e(TAG, "Detection failed: ${e.message}")

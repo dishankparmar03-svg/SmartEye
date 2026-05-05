@@ -74,6 +74,27 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
     }
 
     private val prevFramePositions = mutableListOf<Pair<Int, Int>>()
+
+    private var attentionScore = 100f
+    private var activeMode = "SURVEILLANCE"
+
+    private val attentionTextPaint = Paint().apply {
+        color = Color.WHITE
+        textSize = 80f
+        typeface = Typeface.DEFAULT_BOLD
+        style = Paint.Style.FILL
+    }
+
+    private val barBgPaint = Paint().apply {
+        color = Color.parseColor("#44FFFFFF")
+        style = Paint.Style.FILL
+    }
+
+    fun setAttentionScore(score: Float, mode: String) {
+        attentionScore = score
+        activeMode = mode
+        invalidate()
+    }
     fun setResults(result: ObjectDetectorResult, imgWidth: Int, imgHeight: Int) {
         results = result
         imageWidth = imgWidth
@@ -122,6 +143,50 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
 
         prevFramePositions.clear()
         prevFramePositions.addAll(currentPositions)
+    }
+
+    private fun drawAttentionBar(canvas: Canvas) {
+        val barHeight = 18f
+        val barY = 0f
+        val barWidth = width.toFloat() * (attentionScore / 100f)
+
+        // Background
+        canvas.drawRect(0f, barY, width.toFloat(), barY + barHeight, barBgPaint)
+
+        // Foreground — green to red based on score
+        val barPaint = Paint().apply {
+            style = Paint.Style.FILL
+            color = when {
+                attentionScore >= 70f -> Color.parseColor("#00FF88")
+                attentionScore >= 40f -> Color.parseColor("#FFD700")
+                else -> Color.parseColor("#FF7777")
+            }
+        }
+        canvas.drawRect(0f, barY, barWidth, barY + barHeight, barPaint)
+    }
+
+    private fun drawAttentionText(canvas: Canvas) {
+        val label = "Attention: ${"%.0f".format(attentionScore)}%"
+        val textWidth = attentionTextPaint.measureText(label)
+        val x = width / 2f - textWidth / 2f
+        val y = 110f
+
+        // Shadow for readability
+        val shadowPaint = Paint().apply {
+            color = Color.parseColor("#AA000000")
+            textSize = 80f
+            typeface = Typeface.DEFAULT_BOLD
+            style = Paint.Style.FILL
+        }
+        canvas.drawText(label, x + 2f, y + 2f, shadowPaint)
+
+        // Colour based on score
+        attentionTextPaint.color = when {
+            attentionScore >= 70f -> Color.parseColor("#00FF88")
+            attentionScore >= 40f -> Color.parseColor("#FFD700")
+            else -> Color.parseColor("#FF7777")
+        }
+        canvas.drawText(label, x, y, attentionTextPaint)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -200,6 +265,11 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
                 height - 38f,
                 alertTextPaint
             )
+        }
+        // Draw attention score in classroom mode
+        if (activeMode == "CLASSROOM") {
+            drawAttentionBar(canvas)
+            drawAttentionText(canvas)
         }
     }
 

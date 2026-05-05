@@ -1,0 +1,369 @@
+package com.smarteye.app
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.graphics.Matrix
+import android.net.wifi.WifiManager
+import android.os.*
+import android.text.format.Formatter
+import android.util.*
+import android.view.WindowManager
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
+import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
+import fi.iki.elonen.NanoHTTPD
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import androidx.camera.core.ImageProcessor.Response
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var previewView: PreviewView
+    private lateinit var overlayView: OverlayView
+    private lateinit var statusText: TextView
+    private lateinit var alertText: TextView
+    private lateinit var ipText: TextView
+
+    private lateinit var cameraExecutor: ExecutorService
+    private var objectDetector: ObjectDetector? = null
+    private var streamServer: MjpegServer? = null
+
+    private var lastAlertTime = 0L
+    private val alertCooldown = 3000L
+    private val alertLog = mutableListOf<String>()
+
+    @Volatile
+    private var latestBitmap: Bitmap? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        setContentView(R.layout.activity_main)
+
+        previewView = findViewById(R.id.previewView)
+        overlayView = findViewById(R.id.overlayView)
+        statusText = findViewById(R.id.statusText)
+        alertText = findViewById(R.id.alertText)
+        ipText = findViewById(R.id.ipText)
+
+        if (allPermissionsGranted()) {
+            startCamera()
+        } else {
+            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+        }
+
+        setupDetector()
+        Handler(Looper.getMainLooper()).postDelayed({
+            startStreamServer()
+        }, 2000)
+        cameraExecutor = Executors.newSingleThreadExecutor()
+    }
+
+    private fun setupDetector() {
+        try {
+            val baseOptions = BaseOptions.builder()
+                .setModelAssetPath("efficientdet_lite2.tflite")
+                .build()
+            val options = ObjectDetector.ObjectDetectorOptions.builder()
+                .setBaseOptions(baseOptions)
+                .setRunningMode(RunningMode.IMAGE)
+                .setMaxResults(35)
+                .setScoreThreshold(0.35f)
+                .build()
+            objectDetector = ObjectDetector.createFromOptions(this, options)
+        } catch (e: Exception) {
+            Log.e(TAG, "Detector setup failed: ${e.message}")
+        }
+    }
+
+    private fun startCamera() {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
+        cameraProviderFuture.addListener({
+            val cameraProvider = cameraProviderFuture.get()
+
+            val preview = Preview.Builder().build().also {
+                it.setSurfaceProvider(previewView.surfaceProvider)
+            }
+
+            val imageAnalyzer = ImageAnalysis.Builder()
+                .setResolutionSelector(
+                    androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            androidx.camera.core.resolutionselector.ResolutionStrategy(
+                                Size(1280, 720),
+                                androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
+                )
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+                .also {
+                    it.setAnalyzer(cameraExecutor) { imageProxy ->
+                        processFrame(imageProxy)
+                    }
+                }
+
+            try {
+                cameraProvider.unbindAll()
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageAnalyzer
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "Camera binding failed: ${e.message}")
+            }
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun processFrame(imageProxy: ImageProxy) {
+        val bitmap = Bitmap.createBitmap(
+            imageProxy.width, imageProxy.height, Bitmap.Config.ARGB_8888
+        )
+        imageProxy.use {
+            bitmap.copyPixelsFromBuffer(it.planes[0].buffer)
+        }
+
+        // Rotate to correct orientation
+        val matrix = Matrix().apply { postRotate(90f) }
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+
+        latestBitmap = rotated
+
+        val detector = objectDetector ?: return
+        try {
+            val mpImage = BitmapImageBuilder(rotated).build()
+            val result = detector.detect(mpImage)
+            runOnUiThread { handleResult(result, rotated.width, rotated.height) }
+        } catch (e: Exception) {
+            Log.e(TAG, "Detection failed: ${e.message}")
+        }
+    }
+
+    private fun handleResult(result: ObjectDetectorResult, w: Int, h: Int) {
+        overlayView.setResults(result, w, h)
+
+        val persons = result.detections().filter { d ->
+            d.categories().any { it.categoryName() == "person" }
+        }
+
+        val phones = result.detections().filter { d ->
+            d.categories().any { it.categoryName() == "cell phone" }
+        }
+
+        val personCount = persons.size
+        val now = System.currentTimeMillis()
+
+        // Update status
+        statusText.text = when {
+            personCount == 0 -> "Monitoring — room empty"
+            personCount == 1 -> "1 person in room"
+            else -> "$personCount people in room"
+        }
+
+        // Person alert
+        if (persons.isNotEmpty() && now - lastAlertTime > alertCooldown) {
+            lastAlertTime = now
+            val conf = persons.first().categories().first().score()
+            val time = android.text.format.DateFormat.format("HH:mm:ss", now)
+            val entry = "[$time] $personCount person${if (personCount > 1) "s" else ""} detected"
+            alertLog.add(0, entry)
+            if (alertLog.size > 20) alertLog.removeAt(alertLog.lastIndex)
+            alertText.text = entry
+            vibrate()
+        }
+
+        // Phone alert
+        if (phones.isNotEmpty()) {
+            val time = android.text.format.DateFormat.format("HH:mm:ss", now)
+            val entry = "[$time] PHONE USE DETECTED"
+            if (alertLog.isEmpty() || alertLog[0] != entry) {
+                alertLog.add(0, entry)
+                if (alertLog.size > 20) alertLog.removeAt(alertLog.lastIndex)
+            }
+            alertText.text = "PHONE DETECTED"
+            if (now - lastAlertTime > alertCooldown) {
+                lastAlertTime = now
+                vibrate()
+            }
+        }
+
+        if (persons.isEmpty() && phones.isEmpty()) {
+            alertText.text = "Zone clear"
+        }
+    }
+
+    private fun vibrate() {
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            vibrator.vibrate(VibrationEffect.createOneShot(400, VibrationEffect.DEFAULT_AMPLITUDE))
+        }
+    }
+
+    private fun getLocalIpAddress(): String {
+        try {
+            val interfaces = java.net.NetworkInterface.getNetworkInterfaces()
+            for (intf in interfaces) {
+                val addrs = intf.inetAddresses
+                for (addr in addrs) {
+                    if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                        return addr.hostAddress ?: "unknown"
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("SmartEye", "IP error: ${e.message}")
+        }
+        return "unknown"
+    }
+    private fun startStreamServer() {
+        val ip = getLocalIpAddress()
+        ipText.text = "Stream: http://$ip:9090"
+        try {
+            streamServer = MjpegServer(9090, alertLog) { latestBitmap }
+            streamServer?.start()
+            Log.d("SmartEye", "Stream server started on port 9090")
+        } catch (e: Exception) {
+            Log.e("SmartEye", "Server failed to start: ${e.message}")
+        }
+    }
+    override fun onRequestPermissionsResult(code: Int, perms: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, perms, results)
+        if (code == REQUEST_CODE_PERMISSIONS && allPermissionsGranted()) startCamera()
+    }
+
+    private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
+        ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        cameraExecutor.shutdown()
+        streamServer?.stop()
+        objectDetector?.close()
+    }
+
+    companion object {
+        private const val TAG = "SmartEye"
+        private const val REQUEST_CODE_PERMISSIONS = 10
+        private val REQUIRED_PERMISSIONS = arrayOf(Manifest.permission.CAMERA)
+    }
+}
+
+
+class MjpegServer(
+    port: Int,
+    private val alertLog: List<String>,
+    private val getBitmap: () -> Bitmap?
+) : NanoHTTPD(port) {
+
+    override fun serve(session: IHTTPSession): Response {
+        return when (session.uri) {
+            "/video" -> serveVideo()
+            "/log" -> serveLog()
+            else -> serveDashboard()
+        }
+    }
+
+    private fun serveVideo(): Response {
+        val stream = PipedInputStream()
+        val out = PipedOutputStream(stream)
+
+        Thread {
+            try {
+                while (true) {
+                    val bmp = getBitmap() ?: continue
+                    val baos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 70, baos)
+                    val bytes = baos.toByteArray()
+                    val header = "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.size}\r\n\r\n"
+                    out.write(header.toByteArray())
+                    out.write(bytes)
+                    out.write("\r\n".toByteArray())
+                    out.flush()
+                    Thread.sleep(33)
+                }
+            } catch (e: Exception) {
+                out.close()
+            }
+        }.start()
+
+        return newChunkedResponse(
+            Response.Status.OK,
+            "multipart/x-mixed-replace; boundary=frame",
+            stream
+        )
+    }
+
+    private fun serveLog(): Response {
+        val json = "[" + alertLog.joinToString(",") { "\"$it\"" } + "]"
+        return newFixedLengthResponse(json).also {
+            it.addHeader("Content-Type", "application/json")
+            it.addHeader("Access-Control-Allow-Origin", "*")
+        }
+    }
+
+    private fun serveDashboard(): Response {
+        val html = """
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Smart Eye</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body{background:#111;color:#eee;font-family:sans-serif;margin:0;padding:16px}
+    h2{color:#7cf;margin:0 0 12px}
+    img{width:100%;border-radius:8px;border:1px solid #333}
+    .log{margin-top:16px}
+    .log h3{color:#aaa;font-size:14px;margin:0 0 8px}
+    .entry{padding:8px 12px;font-size:12px;border-bottom:1px solid #222;color:#f99}
+    .entry.ok{color:#6c6}
+  </style>
+  <script>
+    setInterval(()=>{
+      fetch('/log').then(r=>r.json()).then(data=>{
+        document.getElementById('log').innerHTML =
+          data.length ? data.map(e=>`<div class="entry">${'$'}{e}</div>`).join('') :
+          '<div class="entry ok">No alerts yet</div>';
+      });
+    }, 2000);
+  </script>
+</head>
+<body>
+  <h2>Smart Eye</h2>
+  <img src="/video">
+  <div class="log">
+    <h3>Alert log</h3>
+    <div id="log"><div class="entry ok">Loading...</div></div>
+  </div>
+</body>
+</html>
+        """.trimIndent()
+        return newFixedLengthResponse(html)
+    }
+}

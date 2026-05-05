@@ -32,6 +32,8 @@ import java.io.PipedOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import androidx.camera.core.ImageProcessor.Response
+import android.widget.Button
+import android.content.Intent
 
 class MainActivity : AppCompatActivity() {
 
@@ -48,6 +50,10 @@ class MainActivity : AppCompatActivity() {
     private var lastAlertTime = 0L
     private val alertCooldown = 3000L
     private val alertLog = mutableListOf<String>()
+    private var currentMode = "SURVEILLANCE"
+    private lateinit var modeText: TextView
+    private lateinit var btnStop: Button
+
 
     @Volatile
     private var latestBitmap: Bitmap? = null
@@ -57,12 +63,21 @@ class MainActivity : AppCompatActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
+        // All findViewByIds first
         previewView = findViewById(R.id.previewView)
         overlayView = findViewById(R.id.overlayView)
         statusText = findViewById(R.id.statusText)
         alertText = findViewById(R.id.alertText)
         ipText = findViewById(R.id.ipText)
+        modeText = findViewById(R.id.modeText)
+        btnStop = findViewById(R.id.btnStop)
 
+        // Then mode setup
+        currentMode = intent.getStringExtra("MODE") ?: "SURVEILLANCE"
+        modeText.text = "Mode: ${currentMode.lowercase().replaceFirstChar { it.uppercase() }}"
+        btnStop.setOnClickListener { endSession() }
+
+        // Then everything else
         if (allPermissionsGranted()) {
             startCamera()
         } else {
@@ -70,12 +85,35 @@ class MainActivity : AppCompatActivity() {
         }
 
         setupDetector()
-        Handler(Looper.getMainLooper()).postDelayed({
-            startStreamServer()
-        }, 2000)
+        startStreamServer()
         cameraExecutor = Executors.newSingleThreadExecutor()
     }
 
+    private fun endSession() {
+        val intent = Intent(this, ReportActivity::class.java)
+        intent.putExtra("MODE", currentMode)
+        intent.putExtra("REPORT", buildReport())
+        startActivity(intent)
+        finish()
+    }
+
+    private fun buildReport(): String {
+        val sb = StringBuilder()
+        sb.appendLine("===== Smart Eye Session Report =====")
+        sb.appendLine("Mode: $currentMode")
+        sb.appendLine("Time: ${java.util.Date()}")
+        sb.appendLine("====================================")
+        sb.appendLine()
+        if (alertLog.isEmpty()) {
+            sb.appendLine("No events recorded.")
+        } else {
+            sb.appendLine("Events (${alertLog.size} total):")
+            alertLog.reversed().forEach { sb.appendLine(it) }
+        }
+        sb.appendLine()
+        sb.appendLine("====================================")
+        return sb.toString()
+    }
     private fun setupDetector() {
         try {
             val baseOptions = BaseOptions.builder()
@@ -289,6 +327,7 @@ class MjpegServer(
             else -> serveDashboard()
         }
     }
+
 
     private fun serveVideo(): Response {
         val stream = PipedInputStream()

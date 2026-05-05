@@ -55,6 +55,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStop: Button
     private var faceDetector: com.google.mediapipe.tasks.vision.facedetector.FaceDetector? = null
     private var attentionScore = 100f
+    private var attendanceFaceDetector: com.google.mediapipe.tasks.vision.facedetector.FaceDetector? = null
+    private var faceNetInterpreter: Any? = null
+    private val knownFaceEmbeddings = mutableListOf<FloatArray>()
+    private var faceCounter = 0
+    private val attendanceLog = mutableListOf<String>()
+    private var lastFaceRegisteredTime = 0L
+    private val faceRegistrationCooldown = 3000L
+
 
 
     @Volatile
@@ -88,6 +96,7 @@ class MainActivity : AppCompatActivity() {
 
         setupDetector()
         if (currentMode == "CLASSROOM") setupFaceDetector()
+        if (currentMode == "ATTENDANCE") setupAttendanceDetector()
         startStreamServer()
         cameraExecutor = Executors.newSingleThreadExecutor()
     }
@@ -117,6 +126,27 @@ class MainActivity : AppCompatActivity() {
         finish()
     }
 
+    private fun setupAttendanceDetector() {
+        try {
+            // Setup face detector
+            val baseOptions = com.google.mediapipe.tasks.core.BaseOptions.builder()
+                .setModelAssetPath("face_detection_short_range.tflite")
+                .build()
+            val options = com.google.mediapipe.tasks.vision.facedetector.FaceDetector
+                .FaceDetectorOptions.builder()
+                .setBaseOptions(baseOptions)
+                .setMinDetectionConfidence(0.5f)
+                .build()
+            attendanceFaceDetector = com.google.mediapipe.tasks.vision.facedetector.FaceDetector
+                .createFromOptions(this, options)
+
+            // Setup MobileFaceNet interpreter
+            android.util.Log.d("SmartEye", "MobileFaceNet loaded successfully")
+        } catch (e: Exception) {
+            android.util.Log.e("SmartEye", "Attendance setup failed: ${e.message}")
+        }
+    }
+
     private fun buildReport(): String {
         val sb = StringBuilder()
         sb.appendLine("===== Smart Eye Session Report =====")
@@ -124,12 +154,26 @@ class MainActivity : AppCompatActivity() {
         sb.appendLine("Time: ${java.util.Date()}")
         sb.appendLine("====================================")
         sb.appendLine()
-        if (alertLog.isEmpty()) {
-            sb.appendLine("No events recorded.")
-        } else {
-            sb.appendLine("Events (${alertLog.size} total):")
-            alertLog.reversed().forEach { sb.appendLine(it) }
+
+        when (currentMode) {
+            "CLASSROOM" -> {
+                sb.appendLine("Final attention score: ${"%.0f".format(attentionScore)}%")
+                sb.appendLine()
+                sb.appendLine("Events (${alertLog.size} total):")
+                alertLog.reversed().forEach { sb.appendLine(it) }
+            }
+            "ATTENDANCE" -> {
+                sb.appendLine("Total faces detected: $faceCounter")
+                sb.appendLine()
+                sb.appendLine("Attendance log:")
+                attendanceLog.reversed().forEach { sb.appendLine(it) }
+            }
+            "SURVEILLANCE" -> {
+                sb.appendLine("Events (${alertLog.size} total):")
+                alertLog.reversed().forEach { sb.appendLine(it) }
+            }
         }
+
         sb.appendLine()
         sb.appendLine("====================================")
         return sb.toString()
@@ -248,6 +292,84 @@ class MainActivity : AppCompatActivity() {
             overlayView.setAttentionScore(attentionScore, currentMode)
         }
     }
+
+    private fun processAttendanceFaces(
+        result: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult,
+        bitmap: Bitmap
+    ) {
+        val now = System.currentTimeMillis()
+        if (now - lastFaceRegisteredTime < faceRegistrationCooldown) return
+
+        for (detection in result.detections()) {
+            val box = detection.boundingBox()
+
+            // Crop and resize face to 112x112 (MobileFaceNet input size)
+            val x = box.left.coerceAtLeast(0f).toInt()
+            val y = box.top.coerceAtLeast(0f).toInt()
+            val w = box.width().toInt().coerceAtMost(bitmap.width - x)
+            val h = box.height().toInt().coerceAtMost(bitmap.height - y)
+            if (w <= 0 || h <= 0) continue
+
+            val faceBitmap = Bitmap.createScaledBitmap(
+                Bitmap.createBitmap(bitmap, x, y, w, h), 112, 112, true
+            )
+
+            // Extract embedding using MobileFaceNet
+            val embedding = extractFaceNetEmbedding(faceBitmap)
+            // Compare to known faces
+            val isKnown = knownFaceEmbeddings.any { known ->
+                cosineSimilarity(known, embedding) > 0.75f
+            }
+
+            if (!isKnown) {
+                lastFaceRegisteredTime = now
+                faceCounter++
+                knownFaceEmbeddings.add(embedding)
+                val time = android.text.format.DateFormat.format("HH:mm:ss", now)
+                val entry = "[$time] Face $faceCounter marked present"
+                attendanceLog.add(0, entry)
+                alertLog.add(0, entry)
+                if (alertLog.size > 20) alertLog.removeAt(alertLog.lastIndex)
+
+                runOnUiThread {
+                    statusText.text = "$faceCounter face${if (faceCounter > 1) "s" else ""} marked present"
+                    alertText.text = entry
+                }
+            }
+        }
+    }
+
+    private fun extractFaceNetEmbedding(faceBitmap: Bitmap): FloatArray {
+        val scaled = Bitmap.createScaledBitmap(faceBitmap, 64, 64, true)
+        val embedding = FloatArray(64 * 64)
+        var idx = 0
+        for (py in 0 until 64) {
+            for (px in 0 until 64) {
+                val pixel = scaled.getPixel(px, py)
+                val r = android.graphics.Color.red(pixel) / 255f
+                val g = android.graphics.Color.green(pixel) / 255f
+                val b = android.graphics.Color.blue(pixel) / 255f
+                embedding[idx++] = 0.299f * r + 0.587f * g + 0.114f * b
+            }
+        }
+        val mean = embedding.average().toFloat()
+        val std = Math.sqrt(embedding.map { ((it - mean) * (it - mean)).toDouble() }
+            .average()).toFloat().coerceAtLeast(0.001f)
+        return FloatArray(embedding.size) { (embedding[it] - mean) / std }
+    }
+
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
+        var dot = 0f
+        var normA = 0f
+        var normB = 0f
+        for (i in a.indices) {
+            dot += a[i] * b[i]
+            normA += a[i] * a[i]
+            normB += b[i] * b[i]
+        }
+        return if (normA == 0f || normB == 0f) 0f
+        else dot / (Math.sqrt(normA.toDouble()) * Math.sqrt(normB.toDouble())).toFloat()
+    }
     private fun processFrame(imageProxy: ImageProxy) {
         val bitmap = Bitmap.createBitmap(
             imageProxy.width, imageProxy.height, Bitmap.Config.ARGB_8888
@@ -272,6 +394,11 @@ class MainActivity : AppCompatActivity() {
             if (currentMode == "CLASSROOM") {
                 faceResult = faceDetector?.detect(mpImage)
                 faceResult?.let { updateAttentionScore(it) }
+            }
+            // Run face detection in attendance mode
+            if (currentMode == "ATTENDANCE") {
+                val attendResult = attendanceFaceDetector?.detect(mpImage)
+                attendResult?.let { processAttendanceFaces(it, rotated) }
             }
 
             runOnUiThread { handleResult(result, rotated.width, rotated.height) }

@@ -62,6 +62,11 @@ class MainActivity : AppCompatActivity() {
     private val attendanceLog = mutableListOf<String>()
     private var lastFaceRegisteredTime = 0L
     private val faceRegistrationCooldown = 3000L
+    private lateinit var btnSOS: android.widget.Button
+    private var intruderStartTime = 0L
+    private var autoCallDelay = 10000L
+    private var autoCallTriggered = false
+    private var SOS_NUMBER = "9930799603"
 
 
 
@@ -82,6 +87,9 @@ class MainActivity : AppCompatActivity() {
         modeText = findViewById(R.id.modeText)
         btnStop = findViewById(R.id.btnStop)
 
+        btnSOS = findViewById(R.id.btnSOS)
+        btnSOS.setOnClickListener { makeSOSCall() }
+
         // Then mode setup
         currentMode = intent.getStringExtra("MODE") ?: "SURVEILLANCE"
         modeText.text = "Mode: ${currentMode.lowercase().replaceFirstChar { it.uppercase() }}"
@@ -93,10 +101,16 @@ class MainActivity : AppCompatActivity() {
         } else {
             ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
         }
+        val prefs = getSharedPreferences("smarteye", Context.MODE_PRIVATE)
+        SOS_NUMBER = prefs.getString("sos_number", "9930799603") ?: "9930799603"
+        autoCallDelay = (prefs.getInt("auto_call_delay", 10) * 1000L)
 
         setupDetector()
         if (currentMode == "CLASSROOM") setupFaceDetector()
         if (currentMode == "ATTENDANCE") setupAttendanceDetector()
+        if (currentMode == "SURVEILLANCE") {
+            btnSOS.visibility = android.view.View.VISIBLE
+        }
         startStreamServer()
         cameraExecutor = Executors.newSingleThreadExecutor()
     }
@@ -407,6 +421,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun makeSOSCall() {
+        try {
+            val intent = android.content.Intent(android.content.Intent.ACTION_CALL)
+            intent.data = android.net.Uri.parse("tel:$SOS_NUMBER")
+            if (androidx.core.content.ContextCompat.checkSelfPermission(
+                    this, android.Manifest.permission.CALL_PHONE
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+                alertLog.add(0, "[$time] SOS CALL TRIGGERED — $SOS_NUMBER")
+                startActivity(intent)
+            } else {
+                androidx.core.app.ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(android.Manifest.permission.CALL_PHONE),
+                    99
+                )
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("SmartEye", "Call failed: ${e.message}")
+        }
+    }
     private fun handleResult(result: ObjectDetectorResult, w: Int, h: Int) {
         overlayView.setResults(result, w, h)
 
@@ -428,6 +464,20 @@ class MainActivity : AppCompatActivity() {
             else -> "$personCount people in room"
         }
 
+        // Auto call logic for surveillance mode
+        if (currentMode == "SURVEILLANCE") {
+            if (persons.isNotEmpty()) {
+                if (intruderStartTime == 0L) {
+                    intruderStartTime = now
+                } else if (!autoCallTriggered && now - intruderStartTime > autoCallDelay) {
+                    autoCallTriggered = true
+                    makeSOSCall()
+                }
+            } else {
+                intruderStartTime = 0L
+                autoCallTriggered = false
+            }
+        }
         // Person alert
         if (persons.isNotEmpty() && now - lastAlertTime > alertCooldown) {
             lastAlertTime = now

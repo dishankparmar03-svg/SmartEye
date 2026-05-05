@@ -15,6 +15,10 @@ class HomeActivity : AppCompatActivity() {
         val btnClassroom = findViewById<android.widget.Button>(R.id.btnClassroom)
         val btnAttendance = findViewById<android.widget.Button>(R.id.btnAttendance)
         val btnSurveillance = findViewById<android.widget.Button>(R.id.btnSurveillance)
+        val btnSettings = findViewById<Button>(R.id.btnSettings)
+        btnSettings.setOnClickListener {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
 
         btnClassroom.setOnClickListener { startMode("CLASSROOM") }
         btnAttendance.setOnClickListener { startMode("ATTENDANCE") }

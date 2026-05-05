@@ -65,6 +65,17 @@
             android:layout_marginTop="4dp"/>
 
         <Button
+            android:id="@+id/btnSOS"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:text="SOS — Call Now"
+            android:textColor="#FFFFFF"
+            android:backgroundTint="#CC0000"
+            android:layout_marginTop="4dp"
+            android:visibility="gone"
+            android:stateListAnimator="@null"/>
+
+        <Button
             android:id="@+id/btnStop"
             android:layout_width="match_parent"
             android:layout_height="48dp"

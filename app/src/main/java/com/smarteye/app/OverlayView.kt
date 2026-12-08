@@ -7,7 +7,10 @@ import android.view.View
 import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetectorResult
 
 class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs) {
+    var personLabels: List<PersonTracker.Label> = emptyList()
 
+    var fitVideo = false
+    var monitorMode = "SURVEILLANCE"
     private var results: ObjectDetectorResult? = null
     private var imageWidth = 1
     private var imageHeight = 1
@@ -75,7 +78,7 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
 
     private val prevFramePositions = mutableListOf<Pair<Int, Int>>()
 
-    private var attentionScore = 100f
+    private var attentionScore = Float.NaN
     private var activeMode = "SURVEILLANCE"
 
     private val attentionTextPaint = Paint().apply {
@@ -90,7 +93,11 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
         style = Paint.Style.FILL
     }
 
-    fun setAttentionScore(score: Float, mode: String) {
+    private var assessedCount = 0
+    private var detectedCount = 0
+    fun setAttentionScore(score: Float, mode: String, assessed: Int = 0, detected: Int = 0) {
+        assessedCount = assessed
+        detectedCount = detected
         attentionScore = score
         activeMode = mode
         invalidate()
@@ -148,7 +155,7 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
     private fun drawAttentionBar(canvas: Canvas) {
         val barHeight = 18f
         val barY = 0f
-        val barWidth = width.toFloat() * (attentionScore / 100f)
+        val barWidth = width.toFloat() * (if(attentionScore.isFinite()) attentionScore/100f else 0f)
 
         // Background
         canvas.drawRect(0f, barY, width.toFloat(), barY + barHeight, barBgPaint)
@@ -157,6 +164,7 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
         val barPaint = Paint().apply {
             style = Paint.Style.FILL
             color = when {
+                !attentionScore.isFinite() -> Color.LTGRAY
                 attentionScore >= 70f -> Color.parseColor("#00FF88")
                 attentionScore >= 40f -> Color.parseColor("#FFD700")
                 else -> Color.parseColor("#FF7777")
@@ -166,15 +174,18 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
     }
 
     private fun drawAttentionText(canvas: Canvas) {
-        val label = "Attention: ${"%.0f".format(attentionScore)}%"
+        val label = "Attention est.: ${if(attentionScore.isFinite()) "%.0f%%".format(attentionScore) else "N/A"} ($assessedCount/$detectedCount assessed)"
+        val originalSize = attentionTextPaint.textSize
+        val measured = attentionTextPaint.measureText(label)
+        if (measured > width * .94f) attentionTextPaint.textSize = originalSize * width * .94f / measured
         val textWidth = attentionTextPaint.measureText(label)
         val x = width / 2f - textWidth / 2f
-        val y = 110f
+        val y = if (width > height) 65f else 100f
 
         // Shadow for readability
         val shadowPaint = Paint().apply {
             color = Color.parseColor("#AA000000")
-            textSize = 80f
+            textSize = attentionTextPaint.textSize
             typeface = Typeface.DEFAULT_BOLD
             style = Paint.Style.FILL
         }
@@ -182,22 +193,42 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
 
         // Colour based on score
         attentionTextPaint.color = when {
-            attentionScore >= 70f -> Color.parseColor("#00FF88")
+            !attentionScore.isFinite() -> Color.LTGRAY
+                attentionScore >= 70f -> Color.parseColor("#00FF88")
             attentionScore >= 40f -> Color.parseColor("#FFD700")
             else -> Color.parseColor("#FF7777")
         }
         canvas.drawText(label, x, y, attentionTextPaint)
+        attentionTextPaint.textSize = originalSize
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val result = results ?: return
+        val compact = width > height
+        val unit = resources.displayMetrics.scaledDensity
+        labelPaint.textSize = (if (compact) 11f else 14f) * unit
+        counterPaint.textSize = (if (compact) 16f else 22f) * unit
+        attentionTextPaint.textSize = (if (compact) 16f else 22f) * unit
 
-        val scaleX = width.toFloat() / imageWidth
-        val scaleY = height.toFloat() / imageHeight
+        var scaleX = width.toFloat() / imageWidth
+        var scaleY = height.toFloat() / imageHeight
+        if (fitVideo) {
+            val scale = minOf(scaleX, scaleY)
+            scaleX = scale
+            scaleY = scale
+        }
+        val offsetX = (width - imageWidth * scaleX) / 2f
+        val offsetY = (height - imageHeight * scaleY) / 2f
 
         // Draw heatmap
-        drawHeatmap(canvas)
+        if (monitorMode != "ATTENDANCE") {
+            canvas.save()
+            canvas.translate(offsetX, offsetY)
+            canvas.scale(imageWidth * scaleX / width, imageHeight * scaleY / height)
+            drawHeatmap(canvas)
+            canvas.restore()
+        }
 
         var personCount = 0
         var phoneDetected = false
@@ -205,14 +236,15 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
         for (detection in result.detections()) {
             val category = detection.categories().firstOrNull() ?: continue
             val label = category.categoryName()
+            if (monitorMode == "ATTENDANCE" && label != "person") continue
             val conf = category.score()
             val box = detection.boundingBox()
 
             val rect = RectF(
-                box.left * scaleX,
-                box.top * scaleY,
-                box.right * scaleX,
-                box.bottom * scaleY
+                box.left * scaleX + offsetX,
+                box.top * scaleY + offsetY,
+                box.right * scaleX + offsetX,
+                box.bottom * scaleY + offsetY
             )
 
             val isPhone = label == "cell phone"
@@ -235,17 +267,18 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
 
             canvas.drawRect(rect, boxPaint)
 
-            val text = "$label ${"%.0f".format(conf * 100)}%"
+            val displayLabel = if (isPerson) personLabels.firstOrNull { it.box == box }?.text?.let { if(monitorMode == "ATTENDANCE") it.substringBefore(" ·").substringBefore(" |") else it } ?: label else label
+            val text = "$displayLabel ${"%.0f".format(conf * 100)}%"
             val textWidth = labelPaint.measureText(text)
-            canvas.drawRect(rect.left, rect.top - 44f, rect.left + textWidth + 12f, rect.top, bgPaint)
+            canvas.drawRect(rect.left, rect.top - labelPaint.textSize - 8f, rect.left + textWidth + 12f, rect.top, bgPaint)
             canvas.drawText(text, rect.left + 6f, rect.top - 10f, labelPaint)
         }
 
         // Draw people counter top-left
         val counterText = "People: $personCount"
         val counterWidth = counterPaint.measureText(counterText)
-        canvas.drawRoundRect(16f, 16f, counterWidth + 48f, 96f, 12f, 12f, counterBgPaint)
-        canvas.drawText(counterText, 32f, 78f, counterPaint)
+        canvas.drawRoundRect(16f, 16f, counterWidth + 32f, 24f + counterPaint.textSize, 12f, 12f, counterBgPaint)
+        canvas.drawText(counterText, 24f, 16f + counterPaint.textSize, counterPaint)
 
         // Draw phone alert banner
         if (phoneDetected) {
@@ -255,14 +288,14 @@ class OverlayView(context: Context, attrs: AttributeSet?) : View(context, attrs)
             }
             val alertTextPaint = Paint().apply {
                 color = Color.BLACK
-                textSize = 48f
+                textSize = (if (width > height) 14f else 20f) * resources.displayMetrics.scaledDensity
                 typeface = Typeface.DEFAULT_BOLD
             }
-            canvas.drawRect(0f, height - 100f, width.toFloat(), height.toFloat(), alertPaint)
+            canvas.drawRect(0f, height - 44f, width.toFloat(), height.toFloat(), alertPaint)
             canvas.drawText(
                 "PHONE DETECTED",
                 width / 2f - alertTextPaint.measureText("PHONE DETECTED") / 2f,
-                height - 38f,
+                height - 12f,
                 alertTextPaint
             )
         }

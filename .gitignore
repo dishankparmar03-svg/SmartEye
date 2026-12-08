@@ -13,3 +13,10 @@
 .externalNativeBuild
 .cxx
 local.properties
+/keyStore/
+/app/release/
+*.jks
+*.keystore
+*.apk
+*.aab
+/local.properties

@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="#111111"
-    android:padding="24dp">
+    android:padding="12dp">
 
     <TextView
         android:id="@+id/tvReportTitle"
@@ -24,6 +24,8 @@
         android:background="#1A1A1A"
         android:padding="12dp">
 
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+        <LinearLayout android:id="@+id/peoplePanel" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"/>
         <TextView
             android:id="@+id/tvReportContent"
             android:layout_width="match_parent"
@@ -34,22 +36,31 @@
             android:fontFamily="monospace"
             android:lineSpacingExtra="4dp"/>
 
+        </LinearLayout>
     </ScrollView>
 
     <Button
         android:id="@+id/btnSaveReport"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:text="Save as Text File"
+        android:layout_height="44dp"
+        android:text="Save Report"
         android:textColor="#111111"
         android:backgroundTint="#00FF88"
         android:layout_marginTop="16dp"
         android:stateListAnimator="@null"/>
 
     <Button
+        android:id="@+id/btnShareReport"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:text="Share Report"
+        android:textColor="#111111"
+        android:backgroundTint="#FFD700"/>
+
+    <Button
         android:id="@+id/btnDone"
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="44dp"
         android:text="Done"
         android:textColor="#111111"
         android:backgroundTint="#7CCFFF"

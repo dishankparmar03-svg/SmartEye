@@ -1,82 +1,81 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout
-    xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:orientation="vertical"
     android:background="#111111"
     android:gravity="center"
+    android:orientation="vertical"
     android:padding="32dp">
 
     <TextView
         android:id="@+id/tvTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginBottom="8dp"
         android:text="Smart Eye"
         android:textColor="#7CCFFF"
         android:textSize="36sp"
-        android:textStyle="bold"
-        android:layout_marginBottom="8dp"/>
+        android:textStyle="bold" />
 
     <TextView
         android:id="@+id/tvSubtitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginBottom="48dp"
         android:text="Select a mode to begin"
         android:textColor="#888888"
-        android:textSize="14sp"
-        android:layout_marginBottom="48dp"/>
+        android:textSize="14sp" />
 
     <Button
         android:id="@+id/btnClassroom"
         android:layout_width="match_parent"
         android:layout_height="72dp"
-        android:text="Classroom Monitor"
-        android:textSize="18sp"
-        android:textColor="#111111"
-        android:backgroundTint="#7CCFFF"
         android:layout_marginBottom="16dp"
-        android:stateListAnimator="@null"/>
+        android:backgroundTint="#7CCFFF"
+        android:stateListAnimator="@null"
+        android:text="Classroom Monitor"
+        android:textColor="#111111"
+        android:textSize="18sp" />
 
     <TextView
         android:id="@+id/tvClassroomDesc"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginBottom="32dp"
         android:text="Heatmap · People counter · Attention score"
         android:textColor="#555555"
-        android:textSize="12sp"
-        android:layout_marginBottom="32dp"/>
+        android:textSize="12sp" />
 
     <Button
         android:id="@+id/btnAttendance"
         android:layout_width="match_parent"
         android:layout_height="72dp"
-        android:text="Attendance Keeper"
-        android:textSize="18sp"
-        android:textColor="#111111"
-        android:backgroundTint="#00FF88"
         android:layout_marginBottom="16dp"
-        android:stateListAnimator="@null"/>
+        android:backgroundTint="#00FF88"
+        android:stateListAnimator="@null"
+        android:text="Attendance Keeper"
+        android:textColor="#111111"
+        android:textSize="18sp" />
 
     <TextView
         android:id="@+id/tvAttendanceDesc"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginBottom="32dp"
         android:text="Auto face detection · Entry logging"
         android:textColor="#555555"
-        android:textSize="12sp"
-        android:layout_marginBottom="32dp"/>
+        android:textSize="12sp" />
 
     <Button
         android:id="@+id/btnSurveillance"
         android:layout_width="match_parent"
         android:layout_height="72dp"
-        android:text="Surveillance Mode"
-        android:textSize="18sp"
-        android:textColor="#111111"
-        android:backgroundTint="#FF7777"
         android:layout_marginBottom="16dp"
-        android:stateListAnimator="@null"/>
+        android:backgroundTint="#FF7777"
+        android:stateListAnimator="@null"
+        android:text="Surveillance Mode"
+        android:textColor="#111111"
+        android:textSize="18sp" />
 
     <TextView
         android:id="@+id/tvSurveillanceDesc"
@@ -84,16 +83,16 @@
         android:layout_height="wrap_content"
         android:text="Intrusion detection · Auto + manual SOS call"
         android:textColor="#555555"
-        android:textSize="12sp"/>
+        android:textSize="12sp" />
 
     <Button
         android:id="@+id/btnSettings"
         android:layout_width="match_parent"
         android:layout_height="48dp"
-        android:text="Settings"
-        android:textColor="#AAAAAA"
-        android:backgroundTint="#222222"
         android:layout_marginTop="24dp"
-        android:stateListAnimator="@null"/>
+        android:backgroundTint="#222222"
+        android:stateListAnimator="@null"
+        android:text="Settings"
+        android:textColor="#AAAAAA" />
 
 </LinearLayout>

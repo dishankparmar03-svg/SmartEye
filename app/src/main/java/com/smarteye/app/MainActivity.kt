@@ -1,6 +1,12 @@
 package com.smarteye.app
 
 import android.Manifest
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.widget.ImageView
+import android.view.View
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -37,6 +43,77 @@ import android.content.Intent
 
 class MainActivity : AppCompatActivity() {
 
+    private val personTracker = PersonTracker()
+    private val trackingStart = android.os.SystemClock.elapsedRealtime()
+    private var trackingFile: String? = null
+    private var videoMode = false
+    @Volatile private var sessionEnded = false
+    @Volatile private var videoTimeMs = 0L
+    private lateinit var videoView: android.view.TextureView
+    private var player: android.media.MediaPlayer? = null
+    private var videoSurface: android.view.Surface? = null
+    private val videoHandler = Handler(Looper.getMainLooper())
+    private var videoBusy = false
+    private var videoReady = false
+    private var videoCompleted = false
+    private var videoWidth = 0
+    private var videoHeight = 0
+    private var resumeVideo = false
+    private val sampleVideo = object : Runnable {
+        override fun run() {
+            if (sessionEnded || !videoReady) return
+            val p = player ?: return
+            if (p.isPlaying && !videoBusy && videoView.isAvailable && videoWidth > 0 && videoHeight > 0) {
+                val scale = minOf(1f, (if (currentMode == "CLASSROOM") 1280f else 960f) / maxOf(videoWidth, videoHeight))
+                val frame = videoView.getBitmap((videoWidth * scale).toInt().coerceAtLeast(1), (videoHeight * scale).toInt().coerceAtLeast(1))
+                if (frame != null) {
+                    videoBusy = true
+                    videoTimeMs = p.currentPosition.toLong()
+                    ipText.text = "Video: ${videoTimeMs / 1000}s / ${p.duration / 1000}s"
+                    cameraExecutor.execute {
+                        try { processBitmap(frame) }
+                        finally { videoHandler.post { videoBusy = false } }
+                    }
+                }
+            }
+            videoHandler.postDelayed(this, 120L)
+        }
+    }
+    private fun fitVideoView() {
+        if (videoWidth <= 0 || videoHeight <= 0 || overlayView.width == 0 || overlayView.height == 0) return
+        val scale = minOf(overlayView.width.toFloat() / videoWidth, overlayView.height.toFloat() / videoHeight)
+        val lp = videoView.layoutParams
+        val w = (videoWidth * scale).toInt().coerceAtLeast(1)
+        val h = (videoHeight * scale).toInt().coerceAtLeast(1)
+        if (lp.width != w || lp.height != h) { lp.width = w; lp.height = h; videoView.layoutParams = lp }
+    }
+    override fun onPause() {
+        super.onPause()
+        if (videoReady) { resumeVideo = player?.isPlaying == true; player?.pause() }
+    }
+    override fun onResume() {
+        super.onResume()
+        if (videoReady && resumeVideo && !sessionEnded) player?.start()
+    }
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        compactControls()
+        overlayView.invalidate()
+    }
+    private fun compactControls() {
+        val landscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+        val panel = findViewById<android.widget.LinearLayout>(R.id.controlPanel)
+        val dp = resources.displayMetrics.density
+        panel.setPadding((8*dp).toInt(), (4*dp).toInt(), (8*dp).toInt(), (4*dp).toInt())
+        val lp = panel.layoutParams
+        lp.width = if (landscape) (220*dp).toInt() else -1
+        panel.layoutParams = lp
+        for (b in listOf(btnSOS, btnStop)) {
+            b.textSize = if (landscape) 12f else 14f
+            b.layoutParams = b.layoutParams.apply { height = ((if (landscape) 40 else 48)*dp).toInt() }
+        }
+    }
+    private var orientationWatcher: android.view.OrientationEventListener? = null
     private lateinit var previewView: PreviewView
     private lateinit var overlayView: OverlayView
     private lateinit var statusText: TextView
@@ -54,7 +131,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modeText: TextView
     private lateinit var btnStop: Button
     private var faceDetector: com.google.mediapipe.tasks.vision.facedetector.FaceDetector? = null
-    private var attentionScore = 100f
+    private var attentionScore = Float.NaN
     private var attendanceFaceDetector: com.google.mediapipe.tasks.vision.facedetector.FaceDetector? = null
     private var faceNetInterpreter: Any? = null
     private val knownFaceEmbeddings = mutableListOf<FloatArray>()
@@ -66,7 +143,8 @@ class MainActivity : AppCompatActivity() {
     private var intruderStartTime = 0L
     private var autoCallDelay = 10000L
     private var autoCallTriggered = false
-    private var SOS_NUMBER = "9930799603"
+    private var SOS_NUMBER = "8369610730"
+    private var deviceRotation = 0
 
 
 
@@ -77,10 +155,38 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
+        applySmartEyeInsets()
+
+        val display = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+        deviceRotation = display?.rotation ?: android.view.Surface.ROTATION_0
+
+        val orientationListener = object : android.view.OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                val newRotation = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    this@MainActivity.display?.rotation ?: android.view.Surface.ROTATION_0
+                } else {
+                    @Suppress("DEPRECATION")
+                    windowManager.defaultDisplay.rotation
+                }
+                if (newRotation != deviceRotation) {
+                    deviceRotation = newRotation
+                }
+            }
+        }
+        orientationWatcher = orientationListener
+        orientationListener.enable()
 
         // All findViewByIds first
         previewView = findViewById(R.id.previewView)
+        videoView = findViewById(R.id.videoView)
+        videoMode = intent.getStringExtra("SOURCE") == "VIDEO"
         overlayView = findViewById(R.id.overlayView)
+        overlayView.fitVideo = videoMode
         statusText = findViewById(R.id.statusText)
         alertText = findViewById(R.id.alertText)
         ipText = findViewById(R.id.ipText)
@@ -89,31 +195,39 @@ class MainActivity : AppCompatActivity() {
 
         btnSOS = findViewById(R.id.btnSOS)
         btnSOS.setOnClickListener { makeSOSCall() }
+        compactControls()
+        overlayView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> if (videoMode) fitVideoView() }
 
         // Then mode setup
         currentMode = intent.getStringExtra("MODE") ?: "SURVEILLANCE"
+        overlayView.monitorMode = currentMode
         modeText.text = "Mode: ${currentMode.lowercase().replaceFirstChar { it.uppercase() }}"
         btnStop.setOnClickListener { endSession() }
 
-        // Then everything else
-        if (allPermissionsGranted()) {
-            startCamera()
-        } else {
-            ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
-        }
         val prefs = getSharedPreferences("smarteye", Context.MODE_PRIVATE)
         SOS_NUMBER = prefs.getString("sos_number", "9930799603") ?: "9930799603"
         autoCallDelay = (prefs.getInt("auto_call_delay", 10) * 1000L)
 
         setupDetector()
-        if (currentMode == "CLASSROOM") setupFaceDetector()
-        if (currentMode == "ATTENDANCE") setupAttendanceDetector()
-        if (currentMode == "SURVEILLANCE") {
-            btnSOS.visibility = android.view.View.VISIBLE
-        }
-        startStreamServer()
+        setupFaceDetector()
         cameraExecutor = Executors.newSingleThreadExecutor()
+        if (videoMode) {
+            previewView.visibility = View.GONE
+            videoView.visibility = View.VISIBLE
+            btnSOS.visibility = View.GONE
+            modeText.text = "${modeText.text} — Video file"
+            ipText.text = "Preparing video..."
+            val uri = intent.data
+            if (uri != null) startVideo(uri)
+            else statusText.text = "No video selected"
+        } else {
+            if (currentMode == "SURVEILLANCE") btnSOS.visibility = View.VISIBLE
+            startStreamServer()
+            if (allPermissionsGranted()) startCamera()
+            else ActivityCompat.requestPermissions(this, REQUIRED_PERMISSIONS, REQUEST_CODE_PERMISSIONS)
+        }
     }
+
 
     private fun setupFaceDetector() {
         try {
@@ -132,10 +246,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Volatile private var cancelDeepScan = false
+    @Volatile private var reportSourceNote = "Playback/live samples"
     private fun endSession() {
+        if (sessionEnded) return
+        if(videoMode && intent.data!=null) {
+            val wasPlaying=runCatching { player?.isPlaying == true }.getOrDefault(false)
+            if(videoReady) player?.pause()
+            androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Finish video session")
+                .setMessage("Deep analysis replays the watched portion at 250 ms intervals and higher resolution. It can take longer, but collects more observations. The original playback report is kept separately.")
+                .setPositiveButton("Deep analysis") { _,_-> finishSession(true) }
+                .setNegativeButton("Quick report") { _,_-> finishSession(false) }
+                .setNeutralButton("Continue") { _,_-> if(videoReady && wasPlaying) player?.start() }
+                .setOnCancelListener { if(videoReady && wasPlaying) player?.start() }.show()
+        } else finishSession(false)
+    }
+    private fun finishSession(deep:Boolean) {
+        if(sessionEnded) return
+        sessionEnded=true
+        val endMs=if(videoMode && videoReady) runCatching{(if(videoCompleted) player?.duration else player?.currentPosition)?.toLong() ?: videoTimeMs}.getOrDefault(videoTimeMs) else if(videoMode) videoTimeMs else android.os.SystemClock.elapsedRealtime()-trackingStart
+        if(videoReady) player?.pause()
+        videoHandler.removeCallbacks(sampleVideo)
+        btnStop.isEnabled=deep
+        if(deep) { btnStop.text="Cancel deep scan";btnStop.setOnClickListener { cancelDeepScan=true;btnStop.isEnabled=false } }
+        cameraExecutor.execute {
+            val dir=java.io.File(cacheDir,"person_sessions/${System.currentTimeMillis()}")
+            try {
+                val original=personTracker.save(java.io.File(dir,"playback"), endMs = endMs)
+                trackingFile=original.absolutePath
+                if(deep) {
+                    try {
+                        val deepFile=DeepVideoScan.run(this,intent.data!!,checkNotNull(objectDetector),faceDetector,java.io.File(dir,"deep"),endMs,
+                            {cancelDeepScan || isDestroyed}) { message -> runOnUiThread { if(!isDestroyed) statusText.text=message } }
+                        trackingFile=deepFile.absolutePath
+                        reportSourceNote="Deep video analysis; original playback observations kept separately. Legacy alerts below describe playback only."
+                    } catch(e:Exception) {
+                        Log.w(TAG,"Deep analysis stopped; using playback samples",e)
+                        reportSourceNote="Deep scan stopped or failed (${e.message}); using original playback samples."
+                    }
+                }
+            } catch(e:Exception) { Log.e(TAG,"Tracking report failed",e) }
+            runOnUiThread { if(!isDestroyed && !isFinishing) showReport() }
+        }
+    }
+
+    private fun showReport() {
         val intent = Intent(this, ReportActivity::class.java)
         intent.putExtra("MODE", currentMode)
         intent.putExtra("REPORT", buildReport())
+        intent.putExtra("PEOPLE_FILE", trackingFile)
         startActivity(intent)
         finish()
     }
@@ -165,22 +324,21 @@ class MainActivity : AppCompatActivity() {
         val sb = StringBuilder()
         sb.appendLine("===== Smart Eye Session Report =====")
         sb.appendLine("Mode: $currentMode")
+        sb.appendLine("Source: ${if (videoMode) "Video file" else "Live camera"}")
         sb.appendLine("Time: ${java.util.Date()}")
+        sb.appendLine("Analysis: $reportSourceNote")
         sb.appendLine("====================================")
         sb.appendLine()
 
         when (currentMode) {
             "CLASSROOM" -> {
-                sb.appendLine("Final attention score: ${"%.0f".format(attentionScore)}%")
+                sb.appendLine("Final live attention estimate: ${if(attentionScore.isFinite()) "%.0f%%".format(attentionScore) else "Unavailable"}")
                 sb.appendLine()
                 sb.appendLine("Events (${alertLog.size} total):")
                 alertLog.reversed().forEach { sb.appendLine(it) }
             }
             "ATTENDANCE" -> {
-                sb.appendLine("Total faces detected: $faceCounter")
-                sb.appendLine()
-                sb.appendLine("Attendance log:")
-                attendanceLog.reversed().forEach { sb.appendLine(it) }
+                sb.appendLine("Attendance is calculated from reviewed person tracks after the session.")
             }
             "SURVEILLANCE" -> {
                 sb.appendLine("Events (${alertLog.size} total):")
@@ -200,8 +358,8 @@ class MainActivity : AppCompatActivity() {
             val options = ObjectDetector.ObjectDetectorOptions.builder()
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.IMAGE)
-                .setMaxResults(35)
-                .setScoreThreshold(0.35f)
+                .setMaxResults(75)
+                .setScoreThreshold(0.30f)
                 .build()
             objectDetector = ObjectDetector.createFromOptions(this, options)
         } catch (e: Exception) {
@@ -212,6 +370,7 @@ class MainActivity : AppCompatActivity() {
     private fun startCamera() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
+            if (sessionEnded) return@addListener
             val cameraProvider = cameraProviderFuture.get()
 
             val preview = Preview.Builder().build().also {
@@ -252,66 +411,11 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    private fun updateAttentionScore(
-        result: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult
-    ) {
-        val detections = result.detections()
-        if (detections.isEmpty()) return
-
-        var attentiveCount = 0
-        for (detection in detections) {
-            val keypoints = detection.keypoints()
-            if (keypoints.isEmpty) continue
-            val kp = keypoints.get()
-            if (kp.size < 6) continue
-
-            // Keypoint 0 = right eye, 1 = left eye, 2 = nose tip
-            // 3 = mouth center, 4 = right ear, 5 = left ear
-            val rightEye = kp[0]
-            val leftEye = kp[1]
-            val noseTip = kp[2]
-            val rightEar = kp[4]
-            val leftEar = kp[5]
-
-            val eyeLevelDiff = Math.abs(rightEye.y() - leftEye.y())
-            val noseX = noseTip.x()
-            val leftEarX = leftEar.x()
-            val rightEarX = rightEar.x()
-
-// How centered is the nose between the ears (0 = perfect center)
-            val faceWidth = Math.abs(leftEarX - rightEarX)
-            val noseOffset = Math.abs(noseX - (leftEarX + rightEarX) / 2f)
-            val noseCenterRatio = if (faceWidth > 0) noseOffset / faceWidth else 1f
-
-// Eyes must be very level (strict)
-            // Eyes reasonably level
-            val eyesLevel = eyeLevelDiff < 0.06f
-
-// Nose reasonably centered
-            val noseCentered = noseCenterRatio < 0.25f
-
-// Eyes above nose
-            val eyesAboveNose = rightEye.y() < (noseTip.y() - 0.02f) &&
-                    leftEye.y() < (noseTip.y() - 0.02f)
-
-            if (eyesLevel && noseCentered && eyesAboveNose) {
-                attentiveCount++
-            }
-        }
-
-        val score = (attentiveCount.toFloat() / detections.size * 100f)
-        // Smooth the score — don't jump suddenly
-        attentionScore = attentionScore * 0.6f + score * 0.4f
-        runOnUiThread {
-            overlayView.setAttentionScore(attentionScore, currentMode)
-        }
-    }
-
     private fun processAttendanceFaces(
         result: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult,
         bitmap: Bitmap
     ) {
-        val now = System.currentTimeMillis()
+        val now = if (videoMode) videoTimeMs + 10000L else System.currentTimeMillis()
         if (now - lastFaceRegisteredTime < faceRegistrationCooldown) return
 
         for (detection in result.detections()) {
@@ -339,7 +443,7 @@ class MainActivity : AppCompatActivity() {
                 lastFaceRegisteredTime = now
                 faceCounter++
                 knownFaceEmbeddings.add(embedding)
-                val time = android.text.format.DateFormat.format("HH:mm:ss", now)
+                val time = eventTime(now)
                 val entry = "[$time] Face $faceCounter marked present"
                 attendanceLog.add(0, entry)
                 alertLog.add(0, entry)
@@ -385,6 +489,7 @@ class MainActivity : AppCompatActivity() {
         else dot / (Math.sqrt(normA.toDouble()) * Math.sqrt(normB.toDouble())).toFloat()
     }
     private fun processFrame(imageProxy: ImageProxy) {
+        if (sessionEnded) { imageProxy.close(); return }
         val bitmap = Bitmap.createBitmap(
             imageProxy.width, imageProxy.height, Bitmap.Config.ARGB_8888
         )
@@ -393,35 +498,101 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Rotate to correct orientation
-        val matrix = Matrix().apply { postRotate(90f) }
+        val rotationDegrees = when (deviceRotation) {
+            android.view.Surface.ROTATION_0 -> 90f
+            android.view.Surface.ROTATION_90 -> 0f
+            android.view.Surface.ROTATION_180 -> 270f
+            android.view.Surface.ROTATION_270 -> 180f
+            else -> 90f
+        }
+        val matrix = Matrix().apply { postRotate(rotationDegrees) }
         val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        processBitmap(rotated)
+    }
 
+    private fun eventTime(now: Long): String {
+        if (!videoMode) return android.text.format.DateFormat.format("HH:mm:ss", now).toString()
+        val seconds = (now - 10000L).coerceAtLeast(0L) / 1000L
+        return String.format(java.util.Locale.US, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    }
+
+    private fun startVideo(uri: Uri) {
+        fun prepare(texture: android.graphics.SurfaceTexture) {
+            if (sessionEnded) return
+            try {
+                videoSurface = android.view.Surface(texture)
+                player = android.media.MediaPlayer().apply {
+                    setDataSource(this@MainActivity, uri)
+                    setSurface(videoSurface)
+                    setVolume(0f, 0f)
+                    setOnVideoSizeChangedListener { _, w, h -> this@MainActivity.videoWidth = w; this@MainActivity.videoHeight = h; fitVideoView() }
+                    setOnPreparedListener { p ->
+                        videoReady = true
+                        this@MainActivity.videoWidth = p.videoWidth; this@MainActivity.videoHeight = p.videoHeight; fitVideoView()
+                        if (!sessionEnded && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) p.start() else resumeVideo = true
+                        videoHandler.post(sampleVideo)
+                    }
+                    setOnCompletionListener { videoCompleted=true; videoHandler.removeCallbacks(sampleVideo); ipText.text = "Video finished — End Session for report" }
+                    setOnErrorListener { _, _, _ -> videoReady = false; videoHandler.removeCallbacks(sampleVideo); ipText.text = "Unable to play video"; true }
+                    prepareAsync()
+                }
+            } catch (e: Exception) { ipText.text = "Video error: ${e.message}" }
+        }
+        videoView.surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, w: Int, h: Int) = prepare(surface)
+            override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, w: Int, h: Int) {}
+            override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) {}
+            override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture): Boolean { releaseVideo(); return true }
+        }
+        if (videoView.isAvailable) videoView.surfaceTexture?.let { prepare(it) }
+    }
+    private fun releaseVideo() {
+        videoHandler.removeCallbacks(sampleVideo)
+        videoReady = false
+        player?.release(); player = null
+        videoSurface?.release(); videoSurface = null
+    }
+
+    private fun processBitmap(rotated: Bitmap, done: CountDownLatch? = null, duration: Long = 0L) {
+        if (sessionEnded) { done?.countDown(); return }
         latestBitmap = rotated
-
-        val detector = objectDetector ?: return
+        val detector = objectDetector ?: run { done?.countDown(); return }
         try {
             val mpImage = BitmapImageBuilder(rotated).build()
             val result = detector.detect(mpImage)
 
             // Run face detection in classroom mode
-            var faceResult: com.google.mediapipe.tasks.vision.facedetector.FaceDetectorResult? = null
-            if (currentMode == "CLASSROOM") {
-                faceResult = faceDetector?.detect(mpImage)
-                faceResult?.let { updateAttentionScore(it) }
+            val faceResult = faceDetector?.detect(mpImage)
+            val labels = personTracker.update(result, faceResult, rotated,
+                if (videoMode) videoTimeMs else android.os.SystemClock.elapsedRealtime()-trackingStart) { head ->
+                val image = BitmapImageBuilder(head).build()
+                try { faceDetector?.detect(image) } finally { image.close() }
             }
-            // Run face detection in attendance mode
-            if (currentMode == "ATTENDANCE") {
-                val attendResult = attendanceFaceDetector?.detect(mpImage)
-                attendResult?.let { processAttendanceFaces(it, rotated) }
+            if (currentMode == "CLASSROOM") {
+                val score = personTracker.currentOrientation
+                attentionScore = if(score == null) Float.NaN else if(attentionScore.isFinite()) attentionScore*.6f + score*.4f else score
+                val displayScore = attentionScore
+                val assessed = personTracker.assessedCount
+                val detected = personTracker.detectedCount
+                runOnUiThread { if(!sessionEnded) overlayView.setAttentionScore(displayScore,currentMode,assessed,detected) }
             }
 
-            runOnUiThread { handleResult(result, rotated.width, rotated.height) }
+            runOnUiThread {
+                try {
+                    if (!sessionEnded) {
+                        overlayView.personLabels = labels
+                        handleResult(result, rotated.width, rotated.height)
+                    }
+                } finally { done?.countDown() }
+            }
         } catch (e: Exception) {
+            done?.countDown()
             Log.e(TAG, "Detection failed: ${e.message}")
         }
     }
 
     private fun makeSOSCall() {
+        if (videoMode || sessionEnded) return
         try {
             val intent = android.content.Intent(android.content.Intent.ACTION_CALL)
             intent.data = android.net.Uri.parse("tel:$SOS_NUMBER")
@@ -455,7 +626,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val personCount = persons.size
-        val now = System.currentTimeMillis()
+        val now = if (videoMode) videoTimeMs + 10000L else System.currentTimeMillis()
 
         // Update status
         statusText.text = when {
@@ -464,8 +635,13 @@ class MainActivity : AppCompatActivity() {
             else -> "$personCount people in room"
         }
 
+        if (currentMode == "ATTENDANCE") {
+            statusText.text = "$personCount visible · final attendance after review"
+            alertText.text = "Recording observed presence"
+            return
+        }
         // Auto call logic for surveillance mode
-        if (currentMode == "SURVEILLANCE") {
+        if (currentMode == "SURVEILLANCE" && !videoMode) {
             if (persons.isNotEmpty()) {
                 if (intruderStartTime == 0L) {
                     intruderStartTime = now
@@ -482,7 +658,7 @@ class MainActivity : AppCompatActivity() {
         if (persons.isNotEmpty() && now - lastAlertTime > alertCooldown) {
             lastAlertTime = now
             val conf = persons.first().categories().first().score()
-            val time = android.text.format.DateFormat.format("HH:mm:ss", now)
+            val time = eventTime(now)
             val entry = "[$time] $personCount person${if (personCount > 1) "s" else ""} detected"
             alertLog.add(0, entry)
             if (alertLog.size > 20) alertLog.removeAt(alertLog.lastIndex)
@@ -492,8 +668,8 @@ class MainActivity : AppCompatActivity() {
 
         // Phone alert
         if (phones.isNotEmpty()) {
-            val time = android.text.format.DateFormat.format("HH:mm:ss", now)
-            val entry = "[$time] PHONE USE DETECTED"
+            val time = eventTime(now)
+            val entry = "[$time] ${if(currentMode == "SURVEILLANCE") "PHONE USE DETECTED" else "PHONE DETECTED"}"
             if (alertLog.isEmpty() || alertLog[0] != entry) {
                 alertLog.add(0, entry)
                 if (alertLog.size > 20) alertLog.removeAt(alertLog.lastIndex)
@@ -511,6 +687,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun vibrate() {
+        if (videoMode) return
         val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
         } else {
@@ -551,7 +728,7 @@ class MainActivity : AppCompatActivity() {
     }
     override fun onRequestPermissionsResult(code: Int, perms: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
-        if (code == REQUEST_CODE_PERMISSIONS && allPermissionsGranted()) startCamera()
+        if (!videoMode && !sessionEnded && code == REQUEST_CODE_PERMISSIONS && allPermissionsGranted()) startCamera()
     }
 
     private fun allPermissionsGranted() = REQUIRED_PERMISSIONS.all {
@@ -560,9 +737,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        cameraExecutor.shutdown()
+        sessionEnded = true
+        orientationWatcher?.disable()
+        releaseVideo()
         streamServer?.stop()
-        objectDetector?.close()
+        if (::cameraExecutor.isInitialized) {
+            cameraExecutor.execute {
+                objectDetector?.close()
+                faceDetector?.close()
+                attendanceFaceDetector?.close()
+            }
+            cameraExecutor.shutdown()
+        }
     }
 
     companion object {

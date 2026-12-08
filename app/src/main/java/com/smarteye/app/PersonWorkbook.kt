@@ -1,0 +1,53 @@
+package com.smarteye.app
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+object PersonWorkbook {
+    private fun esc(s: String) = s.filter { it >= ' ' || it == '\n' || it == '\t' || it == '\r' }.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;")
+    fun write(out: OutputStream, report: String, people: List<JSONObject>, events: JSONArray, dir: File?, raw: List<JSONObject>, cleanup: ReportCleanup, analysis: String = "Playback/live samples", playback: List<JSONObject> = emptyList()) {
+        val ns = "http://schemas.openxmlformats.org"
+        val office = "$ns/officeDocument/2006/relationships"
+        val rel = "$ns/package/2006/relationships"
+        val ss = "$ns/spreadsheetml/2006/main"
+        val photos = people.mapIndexedNotNull { i,p -> p.optString("photo").takeIf { it.isNotEmpty() }?.let { File(dir,it) }?.takeIf { it.isFile }?.let { i to it } }
+        ZipOutputStream(out).use { z ->
+            fun put(name: String, data: ByteArray) { z.putNextEntry(ZipEntry(name)); z.write(data); z.closeEntry() }
+            fun entry(name: String, data: String) = put(name,data.toByteArray(Charsets.UTF_8))
+            fun relationships(body: String) = """<Relationships xmlns="$rel">$body</Relationships>"""
+            fun link(id: String, type: String, target: String) = """<Relationship Id="$id" Type="$office/$type" Target="$target"/>"""
+            val names = listOf("Dashboard","Cleaned People","Timeline","Raw Data","Processing Log","Diagnostics","Unresolved","Playback Raw")
+            val overrides = (1..8).joinToString("") { """<Override PartName="/xl/worksheets/sheet$it.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>""" }
+            entry("[Content_Types].xml", """<Types xmlns="$ns/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="jpg" ContentType="image/jpeg"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>$overrides${if(photos.isNotEmpty()) """<Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>""" else ""}</Types>""")
+            entry("_rels/.rels",relationships(link("rId1","officeDocument","xl/workbook.xml")))
+            entry("xl/workbook.xml","""<workbook xmlns="$ss" xmlns:r="$office"><sheets>${names.mapIndexed { i,n -> """<sheet name="$n" sheetId="${i+1}" r:id="rId${i+1}"/>""" }.joinToString("")}</sheets></workbook>""")
+            entry("xl/_rels/workbook.xml.rels",relationships((1..8).joinToString(""){link("rId$it","worksheet","worksheets/sheet$it.xml")}+link("rId9","styles","styles.xml")))
+            entry("xl/styles.xml","""<styleSheet xmlns="$ss"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF17365D"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>""")
+            fun sheet(index: Int, rows: List<List<Any?>>, widths: List<Int>, photoRows: Boolean = false) {
+                val data = rows.mapIndexed { i,row -> val r=i+1; val cells=row.mapIndexed { j,v -> val ref="${'A'+j}$r"; val style=if(i==0) 1 else if(index==2 && (j==6 || j==13)) 2 else 0; when(v) { null -> ""; is Number -> """<c r="$ref" s="$style"><v>$v</v></c>"""; else -> """<c r="$ref" s="$style" t="inlineStr"><is><t xml:space="preserve">${esc(v.toString())}</t></is></c>""" } }.joinToString(""); """<row r="$r"${if(photoRows && i>0) " ht=\"76\" customHeight=\"1\"" else ""}>$cells</row>""" }.joinToString("")
+                val cols=widths.mapIndexed { j,w -> """<col min="${j+1}" max="${j+1}" width="$w" customWidth="1"/>""" }.joinToString("")
+                val colors=if(index==2 && rows.size>1) """<conditionalFormatting sqref="G2:G${rows.size}"><cfRule type="colorScale" priority="1"><colorScale><cfvo type="num" val="0"/><cfvo type="num" val="0.5"/><cfvo type="num" val="1"/><color rgb="FFF4B5B5"/><color rgb="FFFFE8A3"/><color rgb="FFB8E1C3"/></colorScale></cfRule></conditionalFormatting>""" else ""
+                val filter=if(index!=1) """<autoFilter ref="A1:${'A'+widths.size-1}${rows.size}"/>""" else ""
+                entry("xl/worksheets/sheet$index.xml","""<worksheet xmlns="$ss" xmlns:r="$office"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>$cols</cols><sheetData>$data</sheetData>$filter$colors${if(photoRows && photos.isNotEmpty()) """<drawing r:id="rId1"/>""" else ""}</worksheet>""")
+            }
+            sheet(1,listOf(listOf("Session overview","Value"),listOf("Analysis source",analysis),listOf("Raw tracks",raw.size),listOf("Reviewed people",people.size),listOf("Hidden groups",cleanup.groups.count{it.hidden}),listOf("Tracks consolidated",raw.size-cleanup.groups.size),listOf("Retained groups with no orientation observations",people.count{it.optInt("faceSamples")==0}),listOf("Reviewed people with repeated phone candidates",people.count{it.getInt("phoneSamples")>0}),listOf("Attention score definition","Forward-facing valid observations / all valid face-orientation observations. Blank means unavailable."),listOf("Caution","Head orientation and phone proximity are estimates; not confirmed attention or phone use."))+report.lines().take(8).map{listOf(it)},listOf(65,95))
+            sheet(2,listOf(listOf("Person ID","Face snapshot","First seen (s)","Last seen (s)","Person samples","Face samples","Attention score % (head orientation)","Repeated phone samples","Phone candidate","Display name","Raw track IDs","All phone samples","Evidence coverage","Orientation coverage (fraction)"))+people.map { p -> val f=p.getInt("faceSamples"); val n=p.getInt("phoneSamples"); listOf(p.getInt("id"),if(p.optString("photo").isEmpty()) "Unavailable" else "",p.getLong("first")/1000.0,p.getLong("last")/1000.0,p.getInt("frames"),f,if(f>0)p.getInt("forward").toDouble()/f else null,n,if(n>0) "Repeated candidate" else "Not confirmed",p.optString("name"),p.optString("sourceIds"),p.optInt("rawPhoneSamples"),p.optString("coverage"),p.optDouble("orientationCoverage",0.0)) },listOf(12,20,19,19,19,17,38,23,23,24,24,20,24,24),true)
+            sheet(3,listOf(listOf("Session time (s)","Raw track ID","Original event","Reviewed name","Review status"))+(0 until events.length()).map { val e=events.getJSONObject(it);val g=cleanup.owner(e.getInt("id")); listOf(e.getLong("ms")/1000.0,e.getInt("id"),e.getString("event"),g?.name?:"",if(g?.hidden==true)"Excluded" else "Retained") },listOf(22,14,42,24,20))
+            sheet(4,listOf(listOf("Raw track ID","First seen (s)","Last seen (s)","Person samples","Face samples","Forward samples","Phone samples","Photo file","Review status","Reviewed name"))+raw.map{p->val g=cleanup.owner(p.getInt("id"));listOf(p.getInt("id"),p.getLong("first")/1000.0,p.getLong("last")/1000.0,p.getInt("frames"),p.getInt("faceSamples"),p.getInt("forward"),p.getInt("phoneSamples"),p.optString("photo"),if(g?.hidden==true)"Excluded" else "Retained",g?.name?:"")},listOf(16,19,19,19,19,19,19,25,20,24))
+            sheet(5,listOf(listOf("Step","Review action"))+cleanup.log.mapIndexed{i,v->listOf(i+1,v)}+listOf(listOf("Original","Original session summary (before review)"))+report.substringAfter("ORIGINAL SESSION SUMMARY (before review)\n", "").lines().map{listOf("Raw",it)},listOf(12,100))
+            sheet(6,listOf(listOf("Track A","Track B","Continuity score","Decision / reason"))+cleanup.diagnostics.map{d->listOf(d.a,d.b,d.score,d.reason)},listOf(16,16,22,90))
+            sheet(7,listOf(listOf("Group ID","Raw track IDs","Person samples","Face samples","Reason / coverage"))+cleanup.groups.filter{it.hidden}.map{g->val p=cleanup.record(g);listOf(g.ids.first(),g.ids.joinToString(", "),p.optInt("frames"),p.optInt("faceSamples"),if(p.optString("photo").isBlank())"No usable face / excluded" else "Short track or manually excluded")},listOf(16,24,20,20,60))
+            sheet(8,listOf(listOf("Original playback track ID","First seen (s)","Last seen (s)","Person samples","Face samples","Forward samples","Phone samples")) + playback.map { p -> listOf(p.getInt("id"),p.getLong("first")/1000.0,p.getLong("last")/1000.0,p.getInt("frames"),p.getInt("faceSamples"),p.getInt("forward"),p.getInt("phoneSamples")) },listOf(25,20,20,20,20,20,20))
+            if(photos.isNotEmpty()) {
+                entry("xl/worksheets/_rels/sheet2.xml.rels",relationships(link("rId1","drawing","../drawings/drawing1.xml")))
+                val anchors=photos.mapIndexed { i,(row,file) -> val id=i+1; put("xl/media/face$id.jpg",file.readBytes()); """<xdr:oneCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>30000</xdr:colOff><xdr:row>${row+1}</xdr:row><xdr:rowOff>30000</xdr:rowOff></xdr:from><xdr:ext cx="850000" cy="850000"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="$id" name="Face $id"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId$id"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="850000" cy="850000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>""" }.joinToString("")
+                entry("xl/drawings/drawing1.xml","""<xdr:wsDr xmlns:xdr="$ns/drawingml/2006/spreadsheetDrawing" xmlns:a="$ns/drawingml/2006/main" xmlns:r="$office">$anchors</xdr:wsDr>""")
+                entry("xl/drawings/_rels/drawing1.xml.rels",relationships(photos.indices.joinToString(""){link("rId${it+1}","image","../media/face${it+1}.jpg")}))
+            }
+        }
+    }
+}

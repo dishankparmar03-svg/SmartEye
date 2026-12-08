@@ -1,1 +1,8 @@
 /build
+/keyStore/
+/app/release/
+*.jks
+*.keystore
+*.apk
+*.aab
+/local.properties
